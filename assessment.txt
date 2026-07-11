@@ -22,17 +22,35 @@ Explain the difference between:
 
 Provide a practical example of how each would be used in a meme coin project.
 
+**Answer:**
+* **Solana Accounts:** On-chain storage buffers that hold state data (e.g., token balances, metadata) and are owned by specific programs. They are rent-exempt and identified by a public key.
+    * *Meme Coin Example:* An `AirdropAccount` that tracks configuration data like the active whitelist, total allocated tokens, and launch timelines.
+* **Programs:** Stateless, executable code accounts (smart contracts) that contain logic. They cannot hold variable data themselves; instead, they mutate the state inside other accounts when instructed by a transaction.
+    * *Meme Coin Example:* The core Anchor program tracking the tokenomics, handling presale buying routes, and executing the distribution logic.
+* **PDAs (Program Derived Addresses):** Public keys generated deterministically off-chain using a combination of seeds and a program ID. They do not have a corresponding private key. This allows the program to programmatically sign CPIs (Cross-Program Invocations) and securely escrow assets.
+    * *Meme Coin Example:* A `vault_pda` serving as a secure token escrow account to hold the project’s rewards pool. No external actor can sign a transaction to drain it; only the program can authorize transfers out of it.
+
 ---
 
 ### Question 2
 
 Why might a Solana project choose Anchor Framework instead of native Solana development?
 
+**Answer:**
+* **Automated Serialization:** Anchor handles account serialization and deserialization automatically via Borsh under the hood. This eliminates the massive, error-prone manual byte-parsing boilerplate required in native development (`pack`/`unpack`).
+* **Built-in Security Guards:** Attributes like `#[account(init, payer = ...)]`, `has_one`, and seed/bump constraints prevent classic exploits like account substitution, missing ownership checks, and uninitialized account data reentrancy right out of the box.
+* **IDL Autogeneration:** Automatically generates an Interface Definition Language (IDL) JSON file. This allows frontend clients and SDKs to seamlessly interact with the program without manual ABI mapping.
+
 ---
 
 ### Question 3
 
 What security risks should be considered when managing a token treasury on Solana?
+
+**Answer:**
+* **Single-Sig Authority Vulnerability:** Using a single admin wallet signature for high-level operations exposes the entire treasury to a single point of failure. If the deployer's private key is compromised, the project is drained. (Mitigation: Use a Multi-Sig like Squads or DAO governance).
+* **Account Substitution Attacks:** Passing a malicious, attacker-controlled token account instead of the true project treasury wallet during instructions. (Mitigation: Implement strict validation checks using seeds and constraints in the context).
+* **Arithmetic Math Exploits:** Unchecked mathematical updates on balances could cause overflows or underflows. (Mitigation: Leverage Rust's native checked math functions like `checked_add` and `checked_sub`).
 
 ---
 
@@ -55,6 +73,27 @@ Provide a short technical review covering:
 5. Recommended next development phase
 
 Maximum: 1 page
+
+**Answer:**
+#### 1. Current Strengths
+The project cleanly separates modular concerns and relies on standard SPL Token infrastructure. The layout provides a straightforward execution environment for fundamental operations like minting and basic operations.
+
+#### 2. Current Limitations
+* **Dynamic Heap Exhaustion:** Storing a dynamic `HashSet<Pubkey>` directly inside on-chain state (`airdrop.rs`) is highly dangerous. As the whitelist scales, it will cause runtime serialization failures or blow past heap boundaries. It also hardcodes a massive, rent-expensive account allocation space.
+* **Broken Vesting Timeline:** The linear vesting calculations in `development_fund.rs` divide the time delta by seconds in a year rather than a month, locking up team tokens for 24 years instead of 24 months. The file also attempts to mutate an immutable variable, causing a compiler crash.
+* **Zero-Cost Loopholes:** The `buy_tokens` routine in `presale.rs` calculates the total cost and checks balances but entirely omits the actual CPI or system transfer of SOL to the vault, allowing anyone to mint unlimited tokens for free.
+
+#### 3. Security Concerns
+* **Missing Account Isolation:** The `liquidity.rs` context lacks proper Anchor seed and bump constraints, allowing attackers to substitute fake, self-controlled state accounts to bypass security.
+* **Non-Deterministic Floating-Points:** Using floating-point values (`f64`) for pricing logic introduces non-deterministic behavior and rounding gaps, which can cause runtime errors on-chain.
+
+#### 4. Features Needed for Production Launch
+* **Merkle Tree Airdrop Setup:** Migrate the whitelist structure to a Merkle root layout to store a single fixed-size 32-byte hash on-chain, keeping the account minimal and rent-efficient.
+* **Defensive Multi-Token CPIs:** Clean, secure routing handlers that execute explicit asset transfers into treasury wallets before state changes take place.
+* **Fixed-Point Integer Math:** Transition all pricing logic to fixed-point arithmetic calculated natively in lamports ($1 \text{ SOL} = 10^9 \text{ lamports}$).
+
+#### 5. Recommended Next Development Phase
+Refactor the fundamental modules first by fixing the compilation errors, replacing floating points with checked integer math, and securing all contexts with tight PDA seeds. Once the baseline is stabilized, transition directly into implementing the staking vault and governance layers.
 
 ---
 
@@ -80,6 +119,81 @@ pub fn transfer_rewards(ctx: Context<TransferRewards>, amount: u64) -> Result<()
 3. What improvements would you make?
 4. What tests would you write?
 
+**Answer:**
+
+#### 1. Missing Validations
+* **Signer Verification:** The context does not explicitly check that the authority calling `transfer_rewards` has permission to distribute tokens.
+* **Token Program and Mint Integrity:** It doesn't verify that the input token accounts belong to the official Token Program or match the correct reward mint.
+* **Escrow / Source Ownership:** There are no constraints ensuring that the source account is the program's official secure rewards vault PDA.
+
+#### 2. Security Risks
+* **Vault Draining via Substitution:** An attacker can pass their own malicious token account as the source (`from`), siphoning ecosystem rewards out of the system arbitrarily.
+* **Unauthorized Execution:** Anyone can call this instruction and trigger transfers if the manager's signature isn't strictly validated.
+
+#### 3. Improvements & Refactoring
+
+We assume `GLOBAL_ADMIN_PUBKEY` is defined as a global environment constant or loaded from a centralized configuration program state. The broken `transfer_context()` setup has been refactored to explicitly implement Anchor's secure `CpiContext::new_with_signer` distribution pattern:
+
+```rust
+// Environmental configuration constant reference
+const GLOBAL_ADMIN_PUBKEY: Pubkey = solana_program::pubkey!("YourAdminPublicKey1111111111111111111111");
+
+#[derive(Accounts)]
+pub struct TransferRewards<'info> {
+    #[account(
+        mut,
+        seeds = [b"rewards-vault"],
+        bump,
+        token::mint = reward_mint,
+        token::authority = vault_authority
+    )]
+    pub rewards_token_vault: Account<'info, TokenAccount>,
+
+    /// CHECK: PDA serving as the token authority signature holder
+    #[account(seeds = [b"vault-auth"], bump)]
+    pub vault_authority: AccountInfo<'info>,
+
+    #[account(
+        mut,
+        constraint = recipient_token_account.mint == reward_mint.key()
+    )]
+    pub recipient_token_account: Account<'info, TokenAccount>,
+
+    pub reward_mint: Account<'info, Mint>,
+    
+    #[account(constraint = reward_manager.key() == GLOBAL_ADMIN_PUBKEY)] 
+    pub reward_manager: Signer<'info>,
+    
+    pub token_program: Program<'info, Token>,
+}
+
+pub fn transfer_rewards(ctx: Context<TransferRewards>, amount: u64) -> Result<()> {
+    let seeds = &[b"vault-auth".as_ref(), &[ctx.bumps.vault_authority]];
+    let signer = &[&seeds[..]];
+
+    token::transfer(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::Transfer {
+                from: ctx.accounts.rewards_token_vault.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer,
+        ),
+        amount,
+    )?;
+
+    Ok(())
+}
+
+```
+
+#### 4. Tests to Write
+* **Happy Path Execution:** Test that an authorized manager successfully transfers the exact rewards amount to a valid whitelisted user, verifying account balances match up perfectly.
+* **Unauthorized Signer Test:** Attempt to execute the transaction using an unauthorized keypair to ensure the Anchor constraint flags a signature failure.
+* **Account Injection Test:** Inject a fake rewards vault account into the context to verify that the PDA seeds constraint rejects the transaction instantly.
+
 ---
 
 ## Section 4 – System Design 
@@ -94,6 +208,30 @@ Briefly explain:
 4. Security considerations
 
 Maximum: 300 words
+
+**Answer:**
+
+#### 1. Required Accounts
+* **Global Pool Config (PDA):** Stores global state like total staked tokens, emission rates, reward mint, and last update timestamp.
+* **User Stake Ledger (PDA):** Derived via `[b"stake_ledger", user.key()]`. Tracks user stake weight, accrued rewards, and entry reward debt index.
+* **Escrow Token Vault (PDA):** Program-owned token account holding deposited stake assets securely.
+
+#### 2. Reward Calculation Approach
+To achieve a constant-time $O(1)$ scaling path, implement a **Global Index Model**. The global index advances whenever total pool weight changes:
+
+$$\text{New Global Index} = \text{Current Index} + \frac{\text{Accumulated Pool Rewards Since Last Update}}{\text{Total Tokens Currently Staked}}$$
+
+When users modify positions, their pending balances compute instantly without loops:
+
+$$\text{Pending Rewards} = (\text{User Staked Amount} \times (\text{Global Index} - \text{User Entry Index})) + \text{Prior Accrued Rewards}$$
+
+#### 3. Reward Distribution Flow
+Rewards flow from an ecosystem pool via secure Token Program CPI transfers. The contract forces an automatic claim of pending rewards immediately before altering any stake allocations. This keeps historical logs accurate before updating base balances.
+
+#### 4. Security Considerations
+* **Reentrancy Protection:** Follow the Checks-Effects-Interactions pattern. Mutate all local ledger and index fields entirely before invoking the external token transfer CPI.
+* **High-Bit Precision Math:** Execute mathematical logic using higher-bit `u128` scale variables to fully eliminate rounding errors or truncation over long timelines.
+* **Flash Loan Safeguards:** Enforce strict minimum lockups or block-cooldown limits to prevent malicious capital from siphoning pool rewards within a single transaction slot.
 
 ---
 
